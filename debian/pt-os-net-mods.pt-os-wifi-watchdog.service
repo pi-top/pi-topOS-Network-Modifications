@@ -7,3 +7,6 @@ ConditionPathExists=/usr/bin/nmcli
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/pt-os-net-mods/wifi-watchdog
+# Drops systemd's per-run start/finish lines; the script's own output is kept
+SyslogLevel=notice
+LogLevelMax=notice

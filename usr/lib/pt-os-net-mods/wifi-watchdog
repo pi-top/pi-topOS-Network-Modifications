@@ -3,9 +3,14 @@
 # while one of its saved networks is in range.
 
 set -u
+export LC_ALL=C.UTF-8
 
 STATE_DIR="${PT_WIFI_WATCHDOG_STATE_DIR:-/run/pt-os-wifi-watchdog}"
 GRACE_SECONDS="${PT_WIFI_WATCHDOG_GRACE_SECONDS:-90}"
+MAX_ATTEMPTS=2
+# NetworkManager retries a saved enterprise login itself, so one attempt can be several logins
+MAX_ATTEMPTS_8021X=1
+AP_IFACE="wlan_ap0"
 
 uptime_seconds() {
 	local up _
@@ -23,10 +28,12 @@ visible_ssids() {
 
 # Saved client profiles usable on $1, highest priority then most recently used first
 candidate_profiles() {
-	local dev="$1" uuid type autoconnect priority timestamp
-	nmcli -t -f UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,TIMESTAMP connection show |
-		while IFS=: read -r uuid type autoconnect priority timestamp; do
-			[ "$type" = "802-11-wireless" ] && [ "$autoconnect" = "yes" ] || continue
+	local dev="$1" uuid type autoconnect priority timestamp active
+	nmcli -t -f UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,TIMESTAMP,ACTIVE connection show |
+		while IFS=: read -r uuid type autoconnect priority timestamp active; do
+			if [ "$type" != "802-11-wireless" ] || [ "$autoconnect" != "yes" ] || [ "$active" != "no" ]; then
+				continue
+			fi
 			echo "$priority $timestamp $uuid"
 		done | sort -k1,1nr -k2,2nr | while read -r _ _ uuid; do
 			local mode ifname
@@ -40,6 +47,31 @@ candidate_profiles() {
 			fi
 			echo "$uuid"
 		done
+}
+
+# Changes when the profile connects (timestamp) or is edited (keyfile contents)
+profile_fingerprint() {
+	local uuid="$1" timestamp file
+	IFS=: read -r _ timestamp file < <(nmcli -t -f UUID,TIMESTAMP,FILENAME connection show | grep -m1 "^${uuid}:")
+	file="${file//\\:/:}"
+	file="${file//\\\\/\\}"
+	echo "${timestamp:-0}:$(sha256sum 2>/dev/null <"${file:-/dev/null}" | cut -d' ' -f1)"
+}
+
+# Watchdog attempts on the profile since it last connected or changed
+attempts_made() {
+	local uuid="$1" count fingerprint
+	read -r count fingerprint 2>/dev/null <"${STATE_DIR}/profiles/${uuid}" || return 0
+	if [ "$fingerprint" = "$(profile_fingerprint "$uuid")" ]; then
+		echo "$count"
+	fi
+}
+
+max_attempts() {
+	case "$(nmcli -g 802-11-wireless-security.key-mgmt connection show uuid "$1")" in
+	wpa-eap* | ieee8021x) echo "$MAX_ATTEMPTS_8021X" ;;
+	*) echo "$MAX_ATTEMPTS" ;;
+	esac
 }
 
 check_device() {
@@ -61,17 +93,25 @@ check_device() {
 	since="$(cat "$marker")"
 	[ $((now - since)) -ge "$GRACE_SECONDS" ] || return
 
-	local visible uuid ssid
+	local visible uuid ssid attempts max tries
 	visible="$(visible_ssids "$dev")"
 	for uuid in $(candidate_profiles "$dev"); do
 		ssid="$(nmcli -g 802-11-wireless.ssid connection show uuid "$uuid")"
 		if [ -n "$ssid" ] && grep -qxF -- "$ssid" <<<"$visible"; then
+			attempts="$(attempts_made "$uuid")"
+			attempts="$((${attempts:-0} + 1))"
+			max="$(max_attempts "$uuid")"
+			[ "$attempts" -le "$max" ] || continue
+			echo "${attempts} $(profile_fingerprint "$uuid")" >"${STATE_DIR}/profiles/${uuid}"
 			echo "${dev} disconnected for $((now - since)) s with '${ssid}' in range; reconnecting"
 			rm -f "$marker"
 			if nmcli --wait 45 connection up uuid "$uuid" ifname "$dev"; then
 				echo "${dev} reconnected to '${ssid}'"
-			else
+			elif [ "$attempts" -lt "$max" ]; then
 				echo "${dev} could not reconnect to '${ssid}'; will retry"
+			else
+				[ "$attempts" = 1 ] && tries="1 attempt" || tries="${attempts} attempts"
+				echo "${dev} could not reconnect to '${ssid}' after ${tries}; not retrying until it connects, its settings change or the next boot"
 			fi
 			return
 		fi
@@ -80,11 +120,12 @@ check_device() {
 
 main() {
 	[ "$(nmcli -t radio wifi 2>/dev/null)" = "enabled" ] || exit 0
-	mkdir -p "$STATE_DIR"
+	mkdir -p "${STATE_DIR}/profiles"
 
 	local dev type state
 	nmcli -t -f DEVICE,TYPE,STATE device | while IFS=: read -r dev type state; do
 		[ "$type" = "wifi" ] || continue
+		[ "$dev" != "$AP_IFACE" ] || continue
 		check_device "$dev" "$state"
 	done
 }
